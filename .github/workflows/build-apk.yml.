@@ -1,0 +1,106 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:   # lets you press "Run workflow" by hand
+
+permissions:
+  contents: write      # lets the build publish the APK on the Releases page
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history, to see which zip was uploaded last
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Any zip name works: the project zip committed most recently is built.
+      # Unzipped project files are used instead only if they are newer than every zip.
+      - name: Find the newest project
+        shell: bash
+        run: |
+          best=""; bestT=0
+          while IFS= read -r -d '' z; do
+            unzip -Z1 "$z" 2>/dev/null | grep -E '(^|/)gradlew$' >/dev/null || continue
+            t=$(git log -1 --format=%ct -- "$z"); t=${t:-0}
+            if [ "$t" -ge "$bestT" ]; then best="$z"; bestT=$t; fi
+          done < <(find . -maxdepth 1 -iname '*.zip' -print0 | sort -zV)
+          rootT=0
+          if [ -f gradlew ]; then rootT=$(git log -1 --format=%ct -- app); rootT=${rootT:-0}; fi
+          if [ -n "$best" ] && [ "$bestT" -ge "$rootT" ]; then
+            mkdir -p _proj
+            unzip -q "$best" -d _proj
+            dir=$(dirname "$(find _proj -name gradlew | head -n 1)")
+            used="$best"
+          elif [ -f gradlew ]; then
+            dir=.; used="the project files in the repo"
+          else
+            echo "No project files and no project zip found in the repo"; exit 1
+          fi
+          echo "Built from: $used" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "USED=$used" >> "$GITHUB_ENV"
+
+      # Every build gets a higher version, so it installs as an update.
+      - name: Raise the version number
+        shell: bash
+        run: |
+          f="$PROJECT_DIR/app/build.gradle.kts"
+          sed -i -E "s/versionCode *= *[0-9]+/versionCode = $((1000 + GITHUB_RUN_NUMBER))/" "$f"
+          sed -i -E "s/(versionName *= *\"[^\"]*)\"/\1-b$GITHUB_RUN_NUMBER\"/" "$f"
+          grep -E "version(Code|Name)" "$f"
+
+      # "shell: bash" turns on pipefail, so a failed build shows a RED cross.
+      - name: Build debug APK
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wickwatch-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+
+      # The APK as a plain file (not a zip): open the repo > Releases > "Wickwatch latest build" > download Wickwatch.apk
+      - name: Publish the APK on the Releases page
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" Wickwatch.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Wickwatch.apk --target "$GITHUB_SHA" --title "Wickwatch latest build" --notes "Build number $GITHUB_RUN_NUMBER, from $USED"
+
+      # If the build failed: put just the errors on the run's Summary page (easy to screenshot) ...
+      - name: Show the build errors
+        if: failure()
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR" 2>/dev/null || true
+          {
+            echo '### Build errors'
+            echo '```'
+            grep -E '^e: |error:|What went wrong' -A3 build.log 2>/dev/null | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ... and keep the full log as a download.
+      - name: Upload build log if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.PROJECT_DIR }}/build.log
+          
